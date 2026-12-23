@@ -136,3 +136,163 @@ Which bug would you like to investigate first? (And let me know whether you want
 
 ---
 Skipped reading `server/lib/*` and the four remaining JSX views (`Dashboard`, `LeadList`, `LeadDetail`, `EnquiryForm`) to keep this turn focused on baseline discovery; did not run `npm run seed`. **Risk:** `npm test` (`node --test test/`) fails on Node `v22.20.0` Windows until either the script or invocation targets test files explicitly.
+
+---
+
+### Session 1 — Bug #4: Cross-Team Lead Access (Turn 2 — Diagnose & RED Test)
+
+**User:**
+
+Let's tackle Bug #4 first: a sales manager can see leads that belong to the Accounts team.
+Use `investigate-first`, `security-and-hardening`, and `test-driven-development`.
+
+1. Check `server/lib/access.js`, `server/app.js` (list, detail, notes, and stats routes), and `server/seed.js` to find the exact root cause.
+2. Explain what's broken with exact file names and line numbers.
+3. Add a failing regression test in `test/` that reproduces Bug #4, and run `node --test test/*.test.js` to confirm the new test fails while the existing 4 tests still pass.
+
+Stop there—don't fix the bug yet so I can review `git diff` and commit the failing test first.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed SKILL.md:L1-216
+Analyzed access.js:L1-11
+Created access.test.js
+Ran run test suite for Bug #4 RED · Exited with code 1
+
+Bug #4 is caused by **three authorization gaps** (OWASP A01: Broken Access Control / IDOR). Seed data is not at fault.
+
+### 1. Root Cause Evidence
+
+1. **`manager` gets admin-level scope in [server/lib/access.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/access.js#L5-L11):**
+   - Lines 1–4 specify `manager - every lead in their team`.
+   - Line 6 instead gives managers unrestricted access:
+     ```js
+     if (user.role === 'admin' || user.role === 'manager') return { where: '1 = 1', params: [] };
+     ```
+   - `GET /api/leads` ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L65-L69)) executes:
+     ```sql
+     SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC
+     ```
+     so any manager (sales or accounts) sees leads from both teams.
+
+2. **`GET /api/leads/:id` checks authentication only, not authorization ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L80-L82)):**
+   ```sql
+   SELECT * FROM leads WHERE id = ?
+   ```
+   `requireUser` verifies the user exists, but `leadScope(req.user)` is never applied, so a sales manager (or any member) can fetch an Accounts lead and its notes directly by ID.
+
+3. **`POST /api/leads/:id/notes` checks authentication only, not authorization ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L95-L99)):**
+   ```sql
+   SELECT id FROM leads WHERE id = ?
+   ```
+   Same missing `leadScope(req.user)` check — a sales manager (or any member) can post notes to an Accounts lead by ID.
+
+4. **Other inspected routes/files:**
+   - `GET /api/stats` ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L61-L63)) has no `requireUser` and returns a global aggregate `leadsToday` count across both teams (no lead records exposed; leaving auth/scoping on stats untouched for now since Bug #2 covers stats).
+   - [server/seed.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/seed.js#L11-L17) and [server/seed.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/seed.js#L40-L41) properly assign user roles/teams (`Ravi Menon`: `manager`/`sales`, `Meera Shah`: `manager`/`accounts`) and separate leads (`team = i % 3 === 0 ? 'accounts' : 'sales'`) with matching team owners.
+
+---
+
+### 2. Failing Regression Test Added (RED)
+
+Created [test/access.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/access.test.js) with 3 focused tests (all reusing `startTestServer` / `addUser` and closing via `t.after()`):
+- `sales manager only sees sales leads in list` — expects `['sales']`
+- `sales manager cannot view an accounts lead by id` — expects `404` (avoids leaking whether the lead ID exists)
+- `sales manager cannot add a note to an accounts lead` — expects `404` and `0` notes inserted
+
+No production files were modified.
+
+---
+
+### 3. Test Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox because localhost `fetch` fails in sandbox):
+
+```text
+# tests 7
+# pass 4
+# fail 3
+# duration_ms 615.3315
+```
+
+- **Failed (expected RED, [test/access.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/access.test.js)):**
+  - `sales manager only sees sales leads in list` — actual `['accounts', 'sales']`, expected `['sales']`
+  - `sales manager cannot view an accounts lead by id` — actual `200`, expected `404`
+  - `sales manager cannot add a note to an accounts lead` — actual `201`, expected `404`
+- **Passed (existing baseline, [test/leads.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/leads.test.js)):** 4/4 (`health check responds`, `enquiry form creates a lead and sends a thank-you email`, `enquiry form rejects a missing email`, `admin can list leads`).
+
+Ready for you to review `git diff` / `git status` and commit the failing test. Say when to proceed with the minimal fix (let me know if you prefer `403` instead of `404` on out-of-scope `:id` requests).
+
+---
+Skipped adding `member` and `admin` cross-team tests in `test/access.test.js` to keep the RED commit minimal for Bug #4 (the planned `leadScope` reuse will enforce all roles on `:id` routes automatically). **Risk:** `x-user-id` is spoofable by design (no login per README), and `GET /api/stats` remains unauthenticated and global until addressed separately.
+
+---
+
+### Session 1 — Bug #4: Cross-Team Lead Access (Turn 3 — Minimal Fix & GREEN)
+
+**User:**
+
+Failing tests are committed. Keep `404` for out-of-scope `:id` requests.
+
+Now apply the minimal fix for Bug #4 using `ponytail`, `security-and-hardening`, and `verification-before-completion`:
+1. Fix `leadScope` in `server/lib/access.js` so `manager` is scoped to their own team (`team = ?`) while `admin` and `member` (and any unknown role fallback) remain properly scoped.
+2. Apply `leadScope(req.user)` on both `GET /api/leads/:id` and `POST /api/leads/:id/notes` in `server/app.js` (wrapping `${scope.where}` in parentheses just in case).
+3. Run `node --test test/*.test.js` and verify all 7 tests pass.
+4. Run a quick `ponytail-review` check on your diff to confirm no unrelated lines were touched.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed SKILL.md:L1-101
+Ran find all callers of leadScope
+Edited access.js
+Edited app.js
+Ran run test suite for Bug #4 GREEN
+Ran inspect git diff for Bug #4
+
+Applied the minimal fix for Bug #4 and verified all 7 tests pass.
+
+### Changes Made
+
+1. **[server/lib/access.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/access.js#L5-L15)** (`leadScope`):
+   - Split `manager` out from `admin`: `manager` now returns `{ where: 'leads.team = ?', params: [user.team] }`.
+   - Kept `admin` as `1 = 1`, `member` as `leads.team = ? AND (leads.owner_id = ? OR leads.owner_id IS NULL)`, and made any unknown role fail closed (`1 = 0`).
+2. **[server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L81-L106)**:
+   - `GET /api/leads/:id`: applies `leadScope(req.user)` via `SELECT * FROM leads WHERE id = ? AND (${scope.where})`, returning `404` when out of scope.
+   - `POST /api/leads/:id/notes`: applies `leadScope(req.user)` via `SELECT id FROM leads WHERE id = ? AND (${scope.where})`, returning `404` when out of scope.
+
+---
+
+### Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 7
+# suites 0
+# pass 7
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 530.4036
+```
+
+- `test/access.test.js`: 3/3 pass (`sales manager only sees sales leads in list`, `sales manager cannot view an accounts lead by id`, `sales manager cannot add a note to an accounts lead`).
+- `test/leads.test.js`: 4/4 pass.
+
+---
+
+### `ponytail-review` Check
+
+**What this change does:** Scopes `manager` queries to their own team in `leadScope`, fails closed (`1 = 0`) on unknown roles, and reuses `leadScope` on `GET /api/leads/:id` and `POST /api/leads/:id/notes` with parentheses around `${scope.where}` so out-of-scope leads return `404`.
+
+Diff touches only `server/lib/access.js` (`+9/-5`) and `server/app.js` (`+8/-2`); no unrelated lines were modified. Looks good. Ship.
+
+Checked all callers of `leadScope` across `server/` (`server/app.js` lines 67, 82, 102 — all parameterized, zero extra queries on Lambda/hosted SQLite), `git diff`, and `node --test test/*.test.js` (7/7 pass).
+**Not checked:** `member` and unknown-role paths on `:id` routes have no dedicated test in `test/access.test.js` (and `GET /api/stats` remains unauthenticated/global, outside Bug #4).
+
+Ready for you to commit and name the next bug.
