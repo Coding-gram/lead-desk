@@ -459,4 +459,162 @@ Changed files: `server/migrations/004_backfill_notes_content.sql` (new, 4 lines)
 Checked `004` against `schema_migrations`-tracked `001`–`003`, `seed.js` output (`399` notes, `0` empty), and `node --test test/*.test.js` (9/9 pass).
 **Not checked:** The `content = ''` branch in `004` has no dedicated test case in `test/notes.test.js` (only `content IS NULL` is asserted), and `data/lead-desk.db` was not seeded or mutated in the repo.
 
+---
+
+### Session 3 — Bug #1: Late-Night Leads Missing from Digest (Turn 6 — Diagnose & RED Test)
+
+**User:**
+
+Bug #5 is committed and pushed. Let's work ONLY on Bug #1 next:
+"Leads that come in late at night are missing from the next morning's summary."
+
+Use `investigate-first`, `systematic-debugging`, and `test-driven-development`.
+
+1. Inspect `server/lib/digest.js`, `server/app.js` (`POST /api/leads` and `POST /api/internal/digest`), `server/migrations/001_init.sql`, and `test/helpers.js` (`clock` injection) to confirm how timestamps are stored and how the 9:00 AM IST daily summary queries yesterday's leads.
+2. Explain the exact root cause with file paths, line numbers, and concrete IST/UTC timestamp examples.
+3. Add a failing regression test in `test/` (using `startTestServer({ clock })`) that reproduces late-night IST leads (e.g., 10:30 PM – 11:59 PM IST) being missed by the next morning's 9:00 AM IST digest, and run `node --test test/*.test.js` to confirm RED.
+
+Stop before fixing anything so I can review and commit the failing test first.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed digest.js:L1-24
+Analyzed app.js:L35-65
+Ran search digest and timezone usage in server
+Ran compare digestWindow output under UTC and IST
+Ran check Node TZ handling and SQLite timestamp format · Exited with code 1
+Ran check SQLite created_at strftime format · Exited with code 1
+Created digest.test.js
+Ran run test suite for Bug #1 RED · Exited with code 1
+
+Bug #1 is caused by a missing `+05:30` offset on `start` in `digestWindow()`, combined with a false timezone assumption about AWS Lambda.
+
+### 1. Root Cause Evidence
+
+1. **Asymmetric timezone parsing in [server/lib/digest.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/digest.js#L5-L11):**
+   ```js
+   const ymd = new Date(now.getTime() - 24 * 60 * 60 * 1000 + IST_OFFSET_MS).toISOString().slice(0, 10);
+   // The server runs in the Mumbai region, so local midnight is IST midnight.
+   const start = new Date(`${ymd}T00:00:00`);
+   const end = new Date(`${ymd}T23:59:59.999+05:30`);
+   ```
+   - Line 8 omits `+05:30`, so JavaScript parses `start` in the **host OS timezone**.
+   - Line 9 includes `+05:30`, so `end` is always parsed as IST.
+   - Contrary to the comment on line 7 and [README.md](file:///C:/Users/hp/Desktop/MM/lead-desk/README.md#L74), AWS Lambda defaults to **UTC** in every region (including `ap-south-1`).
+
+2. **How timestamps are stored and queried:**
+   - `POST /api/leads` ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L49-L51)) omits `created_at`, so SQLite uses [001_init.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/001_init.sql#L19):
+     ```sql
+     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     ```
+     which is always UTC ISO-8601 (`...Z`).
+   - `POST /api/internal/digest` ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L115-L117)) calls `runDigest(db, mailer, clock())`.
+   - `runDigest()` ([server/lib/digest.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/digest.js#L13-L17)) runs:
+     ```sql
+     SELECT id, name, email, team, created_at FROM leads WHERE created_at >= ? AND created_at <= ? ORDER BY created_at
+     ```
+     with `start.toISOString()` and `end.toISOString()`.
+
+3. **Concrete IST/UTC examples (verified with Node under `TZ=UTC` vs `TZ=Asia/Kolkata`):**
+   For a scheduler run at `2026-12-24 09:00:00 IST` (`2026-12-24T03:30:00.000Z`, `ymd = 2026-12-23`):
+   - **Under `TZ=Asia/Kolkata` (dev laptop):** `start = 2026-12-22T18:30:00.000Z`, `end = 2026-12-23T18:29:59.999Z` — works by coincidence.
+   - **Under `TZ=UTC` (AWS Lambda default):** `start = 2026-12-23T00:00:00.000Z` (**`05:30 IST`**), `end = 2026-12-23T18:29:59.999Z` (`23:59:59.999 IST`) — **5.5 hours missing!**
+   - **Correction to the `10:30 PM – 11:59 PM IST` example:** Because `end` already has `+05:30`, a lead at `2026-12-23 23:59:00 IST` (`2026-12-23T18:29:00.000Z`) **is already included** even under `TZ=UTC`. The leads actually dropped are **after-midnight late-night IST leads (`00:00:00.000 – 05:29:59.999 IST`)**, which fall on the previous UTC date (`18:30:00.000Z – 23:59:59.999Z`):
+     - `2026-12-23 00:30:00 IST` = `2026-12-22T19:00:00.000Z` → `< 2026-12-23T00:00:00.000Z` (**dropped**)
+     - `2026-12-23 05:29:00 IST` = `2026-12-22T23:59:00.000Z` → `< 2026-12-23T00:00:00.000Z` (**dropped**)
+
+---
+
+### 2. Failing Regression Test Added (RED)
+
+Created [test/digest.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/digest.test.js) setting `process.env.TZ = 'UTC'` (restored in `t.after()`) and calling `startTestServer({ clock: () => new Date('2026-12-24T09:00:00+05:30') })`. Because `POST /api/leads` uses SQLite's `now` rather than `clock()`, the test inserts leads with explicit UTC `created_at` strings spanning both out-of-window boundaries (`2026-12-22 23:59:59.999 IST`, `2026-12-24 00:00:00.000 IST`), both dropped after-midnight times (`00:30 IST`, `05:29 IST`), and late evening (`23:59 IST`).
+
+No production files were modified.
+
+---
+
+### 3. Test Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 10
+# pass 9
+# fail 1
+# duration_ms 3311.4754
+```
+
+- **Failed (expected RED, [test/digest.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/digest.test.js)):**
+  - `9:00 AM IST digest includes after-midnight IST leads even when server TZ is UTC` — actual `['Late Evening IST']`, expected `['After Midnight IST', 'Before Dawn IST', 'Late Evening IST']`.
+- **Passed (existing suite):** `test/access.test.js` (3/3), `test/leads.test.js` (4/4), `test/notes.test.js` (2/2).
+
+Ready for you to review and commit the failing test. Say when to proceed with the 1-line `+05:30` fix on `server/lib/digest.js:8` (and confirm whether to also fix the misleading comment on line 7).
+
+---
+Did not modify `README.md` or test non-UTC/non-IST timezones (e.g., `America/New_York`), since adding `+05:30` makes `start` timezone-independent everywhere. **Risk:** On a developer machine running in IST (`+05:30`), running `digestWindow` without `TZ=UTC` masks this bug completely.
+
+---
+
+### Session 3 — Bug #1: Late-Night Leads Missing from Digest (Turn 7 — Minimal Fix & GREEN)
+
+**User:**
+
+Failing test is committed. Now apply the minimal fix for Bug #1 using `ponytail` and `verification-before-completion`:
+
+1. In `server/lib/digest.js`, add `+05:30` to `start` on line 8 (`new Date(\`${ymd}T00:00:00+05:30\`)`) and update the misleading comment on line 7 so it accurately explains why explicit `+05:30` is required (AWS Lambda runs in UTC regardless of region).
+2. Run `node --test test/*.test.js` and confirm all 10 tests pass.
+3. Run a quick `ponytail-review` check on `git diff` to verify only `server/lib/digest.js` changed.
+
+---
+
+**Assistant (Antigravity):**
+
+Edited digest.js
+Ran run test suite for Bug #1 GREEN
+Ran inspect git status and diff for Bug #1
+
+Applied the minimal fix for Bug #1 and verified all 10 tests pass.
+
+### Changes Made
+
+- **[server/lib/digest.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/digest.js#L7-L8)**:
+  - Updated `start` to `new Date(\`${ymd}T00:00:00+05:30\`)` (matching `end` on line 9).
+  - Replaced the misleading comment on line 7 with: `// Always use explicit +05:30; AWS Lambda runs in UTC regardless of region.`
+
+---
+
+### Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 10
+# suites 0
+# pass 10
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 896.7911
+```
+
+- `test/digest.test.js`: 1/1 pass (`9:00 AM IST digest includes after-midnight IST leads even when server TZ is UTC`).
+- `test/access.test.js`: 3/3 pass.
+- `test/leads.test.js`: 4/4 pass.
+- `test/notes.test.js`: 2/2 pass.
+
+---
+
+### `ponytail-review` Check
+
+**What this change does:** Pins `start` in `digestWindow()` to `+05:30` (matching `end`) so the daily digest covers `00:00:00.000`–`23:59:59.999 IST` regardless of server timezone, and corrects the comment explaining why.
+
+`git status --short` shows only `server/lib/digest.js` (`+2/-2`). Looks good. Ship.
+
+Checked `digestWindow` (`start`, `end`, `ymd`) and `node --test test/*.test.js` (10/10 pass).
+**Not checked:** `README.md:74` still states the server clock is in IST (left untouched per minimal diff scope).
+
+
 

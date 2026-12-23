@@ -1,10 +1,11 @@
 # Lead Desk — Incident Report
 
 ## 1. Late-night leads missing from next morning's summary
-- **How I found it:** _TBD_
-- **Root cause:** _TBD_
-- **Fix:** _TBD_
-- **Verification:** _TBD_
+- **How I found it:** Inspected `server/lib/digest.js`, `server/app.js`, `server/migrations/001_init.sql`, and `test/helpers.js` to trace how `leads.created_at` timestamps are stored (UTC ISO-8601 via SQLite `strftime`) and how `digestWindow()` computes the previous day's window for the 9:00 AM IST scheduler.
+- **Root cause:** In `server/lib/digest.js`, `digestWindow()` parsed `end` with an explicit `+05:30` offset (`${ymd}T23:59:59.999+05:30`) but omitted the offset on `start` (`${ymd}T00:00:00`), assuming the AWS Lambda host clock in `ap-south-1` runs in IST. AWS Lambda runs in UTC regardless of region, so `start` evaluated to `00:00:00Z` (`05:30:00 IST`) instead of `18:30:00Z` the previous UTC evening (`00:00:00 IST`). Any late-night lead arriving between `00:00:00` and `05:29:59.999 IST` fell before `start` and was silently dropped from the digest (while running locally in IST masked the bug).
+- **Fix:** Updated `start` in `server/lib/digest.js` to explicitly include `+05:30` (`new Date(`${ymd}T00:00:00+05:30`)`) so the digest window always covers the full IST day regardless of host timezone, and corrected the misleading inline comment.
+- **Verification:** Added a regression test in `test/digest.test.js` with `TZ=UTC` and `clock` set to `2026-12-24T09:00:00+05:30`, covering leads at `00:30 IST`, `05:29 IST`, `23:59 IST`, and out-of-window boundaries. Confirmed the test failed before the fix (dropping the after-midnight leads) and all 10 tests pass after (`node --test test/*.test.js`).
+
 
 ## 2. "Leads today" counter drops back to zero on the live site
 - **How I found it:** _TBD_
