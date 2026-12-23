@@ -295,4 +295,168 @@ Diff touches only `server/lib/access.js` (`+9/-5`) and `server/app.js` (`+8/-2`)
 Checked all callers of `leadScope` across `server/` (`server/app.js` lines 67, 82, 102 — all parameterized, zero extra queries on Lambda/hosted SQLite), `git diff`, and `node --test test/*.test.js` (7/7 pass).
 **Not checked:** `member` and unknown-role paths on `:id` routes have no dedicated test in `test/access.test.js` (and `GET /api/stats` remains unauthenticated/global, outside Bug #4).
 
-Ready for you to commit and name the next bug.
+---
+
+### Session 2 — Bug #5: Empty Notes After Migration 003 (Turn 4 — Diagnose & RED Test)
+
+**User:**
+
+Bug #4 is committed and pushed. Let's work ONLY on Bug #5 next:
+"After the latest database migration, the notes on every lead show up empty."
+
+Use `investigate-first`, `systematic-debugging`, and `test-driven-development`.
+Remember the README production rule: migrations `001` to `003` are already applied in production and must NOT be edited.
+
+1. Inspect `server/migrations/002_notes.sql`, `server/migrations/003_notes_content.sql`, `server/db.js`, `server/app.js` (note read/write queries), and `web/src/LeadDetail.jsx` to confirm the exact root cause.
+2. Explain what went wrong with exact file paths and line numbers.
+3. Add a failing regression test in `test/` that reproduces pre-migration notes (with text in `body`) showing up empty after migrations run, and run `node --test test/*.test.js` to confirm RED.
+
+Stop there so I can review and commit the failing test before we fix it.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed LeadDetail.jsx:L1-54
+Analyzed app.js:L80-120
+Ran search all references to notes table
+Created notes.test.js
+Ran run test suite for Bug #5 RED · Exited with code 1
+
+Bug #5 is caused by an inverted `WHERE` clause in migration `003` that matched zero existing rows, leaving `notes.content` as `NULL` on every pre-migration note.
+
+### 1. Root Cause Evidence
+
+1. **Migration `003` backfills the wrong rows ([server/migrations/003_notes_content.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/003_notes_content.sql#L3-L4)):**
+   - [server/migrations/002_notes.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/002_notes.sql#L1-L7) originally created `notes` with `body TEXT NOT NULL` and no `content` column.
+   - Line 3 of `003_notes_content.sql` adds `content TEXT` (nullable, so every existing row gets `content = NULL`).
+   - Line 4 then runs:
+     ```sql
+     UPDATE notes SET content = body WHERE content IS NOT NULL;
+     ```
+     Because every existing row has `content IS NULL`, this updates **0 rows**. All pre-migration text remains intact in `body`, while `content` stays `NULL`.
+
+2. **Why `003` cannot be edited ([server/db.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/db.js#L16-L35)):**
+   - `migrate()` records each applied filename in `schema_migrations` inside a `BEGIN`/`COMMIT` transaction and skips already-recorded files (`if (applied.has(file)) continue;` on line 22). Since `001`–`003` are already recorded in production, editing `003_notes_content.sql` would never run there — a new numbered migration (e.g., `004_...sql`) is required.
+
+3. **Why notes render empty in the API and UI:**
+   - `GET /api/leads/:id` ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L88-L94)) reads only `notes.content AS text`:
+     ```sql
+     SELECT notes.id, notes.content AS text, notes.created_at, users.name AS author
+     FROM notes JOIN users ON users.id = notes.author_id
+     WHERE notes.lead_id = ? ORDER BY notes.created_at
+     ```
+     returning `text: null` for every pre-migration row.
+   - `POST /api/leads/:id/notes` ([server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L108-L110)) dual-writes both `body` and `content`, so newly submitted API notes display normally.
+   - [web/src/LeadDetail.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/LeadDetail.jsx#L37-L44) checks `lead.notes.length === 0` (false, so `"No notes yet."` is hidden) and renders `<p>{n.text}</p>`, which renders blank for `null`.
+
+4. **Secondary finding for fresh local DBs ([server/seed.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/seed.js#L35)):**
+   - `seed.js` runs `migrate(db)` on line 4 and then inserts notes into `body` only (`INSERT INTO notes (lead_id, author_id, body, created_at) VALUES (?, ?, ?, ?)`), leaving `content` as `NULL` on seeded databases even after a `004` migration. Worth confirming whether you want that updated alongside `004` in the fix step.
+
+---
+
+### 2. Failing Regression Tests Added (RED)
+
+Created [test/notes.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/notes.test.js), which simulates a production DB with `001`–`003` already recorded in `schema_migrations` (a note written before `003`), then calls `migrate(db)` so editing `003` cannot accidentally pass it:
+- `migration backfills notes.content when 003 was already applied`
+- `GET /api/leads/:id returns pre-migration note text`
+
+No production files or migrations were modified.
+
+---
+
+### 3. Test Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 9
+# pass 7
+# fail 2
+# duration_ms 4401.2085
+```
+
+- **Failed (expected RED, [test/notes.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/notes.test.js)):**
+  - `migration backfills notes.content when 003 was already applied` — actual `null`, expected `'Called customer, waiting on reply.'`
+  - `GET /api/leads/:id returns pre-migration note text` — actual `null`, expected `'Called customer, waiting on reply.'`
+- **Passed (existing suite):** `test/access.test.js` (3/3) and `test/leads.test.js` (4/4).
+
+Ready for you to review and commit the failing test. Say when to proceed with the minimal fix (and confirm whether to also update `server/seed.js:35`).
+
+---
+Did not check whether production already has any notes created with `content = ''` (empty string) vs `NULL`, nor whether `data/lead-desk.db` exists locally yet. **Risk:** Editing `003_notes_content.sql` would leave production broken; only a new `004_*.sql` migration fixes already-migrated databases.
+
+---
+
+### Session 2 — Bug #5: Empty Notes After Migration 003 (Turn 5 — Minimal Fix & GREEN)
+
+**User:**
+
+Failing tests are committed. Now apply the minimal fix for Bug #5 using `ponytail` and `verification-before-completion`:
+
+1. Do NOT edit migrations `001`–`003`. Add a new migration `server/migrations/004_backfill_notes_content.sql` that backfills `notes.content` from `notes.body` where `content IS NULL OR content = ''` (and `body IS NOT NULL`).
+2. Yes, update `server/seed.js` line 35 so seeded notes populate both `body` and `content` (matching `POST /api/leads/:id/notes`), so `npm run seed` doesn't produce blank notes locally.
+3. In `GET /api/leads/:id` (`server/app.js`), consider `COALESCE(NULLIF(notes.content, ''), notes.body) AS text` only if clean and minimal; otherwise keep `app.js` untouched if `004` + `seed.js` fully covers all paths.
+4. Run `node --test test/*.test.js` to verify all 9 tests pass, and run a quick `ponytail-review` on `git diff`.
+
+---
+
+**Assistant (Antigravity):**
+
+Created 004_backfill_notes_content.sql
+Edited seed.js
+Ran run test suite for Bug #5 GREEN
+Ran inspect git status and diff for Bug #5
+Ran verify seed script populates notes.content
+
+Applied the minimal fix for Bug #5 and verified all 9 tests pass.
+
+### Changes Made
+
+1. **Added [server/migrations/004_backfill_notes_content.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/004_backfill_notes_content.sql)** (migrations `001`–`003` untouched):
+   ```sql
+   UPDATE notes
+   SET content = body
+   WHERE (content IS NULL OR content = '') AND body IS NOT NULL;
+   ```
+2. **Updated [server/seed.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/seed.js#L35-L58)**:
+   - Writes both `body` and `content` when seeding notes (matching `POST /api/leads/:id/notes`).
+3. **Left [server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L88-L94) untouched:**
+   - All write paths (`POST /api/leads/:id/notes` and `seed.js`) now populate `content`, and `004` backfills existing rows. Keeping `GET /api/leads/:id` on `notes.content AS text` avoids adding a `notes.body` dependency that would break when `body` is dropped in a later release (per [003_notes_content.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/003_notes_content.sql#L2)).
+
+---
+
+### Verification
+
+- **`node --test test/*.test.js`** (run in `C:\Users\hp\Desktop\MM\lead-desk`, outside sandbox for localhost `fetch`):
+  ```text
+  # tests 9
+  # suites 0
+  # pass 9
+  # fail 0
+  # cancelled 0
+  # skipped 0
+  # todo 0
+  # duration_ms 906.8305
+  ```
+  - `test/notes.test.js`: 2/2 pass (`migration backfills notes.content when 003 was already applied`, `GET /api/leads/:id returns pre-migration note text`).
+  - `test/access.test.js`: 3/3 pass.
+  - `test/leads.test.js`: 4/4 pass.
+- **Seed smoke check** (run against scratch DB `seed-check.db`, leaving `data/` untouched):
+  ```text
+  Seeded 5 users and 400 leads.
+  { total: 399, empty: 0 }
+  ```
+
+---
+
+### `ponytail-review` Check
+
+**What this change does:** Adds migration `004` to copy `notes.body` into `notes.content` for any row where `content` is `NULL` or `''` (and `body` is non-null), and updates `server/seed.js` to populate both columns so fresh seeded DBs match the API write path.
+
+Changed files: `server/migrations/004_backfill_notes_content.sql` (new, 4 lines) and `server/seed.js` (`+5/-2`). Migrations `001`–`003` and `server/app.js` are untouched. (`git status` also shows your uncommitted 1-line edit in `TRANSCRIPT.md`.) Looks good. Ship.
+
+Checked `004` against `schema_migrations`-tracked `001`–`003`, `seed.js` output (`399` notes, `0` empty), and `node --test test/*.test.js` (9/9 pass).
+**Not checked:** The `content = ''` branch in `004` has no dedicated test case in `test/notes.test.js` (only `content IS NULL` is asserted), and `data/lead-desk.db` was not seeded or mutated in the repo.
+
+

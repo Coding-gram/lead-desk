@@ -31,10 +31,18 @@
 
 
 ## 5. Notes on every lead show up empty after latest database migration
-- **How I found it:** _TBD_
-- **Root cause:** _TBD_
-- **Fix:** _TBD_
-- **Verification:** _TBD_
+- **How I found it:** Inspected `server/migrations/002_notes.sql`, `server/migrations/003_notes_content.sql`, `server/db.js`, `server/app.js`, `server/seed.js`, and `web/src/LeadDetail.jsx` to trace how notes are stored, migrated, queried, and rendered.
+- **Root cause:**
+  1. `server/migrations/003_notes_content.sql` added a nullable `content` column to `notes` and then ran `UPDATE notes SET content = body WHERE content IS NOT NULL;`. Because every pre-migration row started with `content = NULL`, the inverted `WHERE` clause updated 0 rows, leaving all existing notes with `content = NULL` while the original text remained in `body`.
+  2. `GET /api/leads/:id` (`server/app.js`) selects `notes.content AS text`, returning `null`, which `web/src/LeadDetail.jsx` renders as blank paragraphs (`<p>{n.text}</p>`).
+  3. Because `server/db.js` tracks applied filenames in `schema_migrations` and migrations `001`–`003` are already applied in production, editing `003` would never re-run on production databases.
+  4. Additionally, `server/seed.js` still inserted notes into `body` only, causing freshly seeded local databases to also have `content = NULL`.
+- **Fix:**
+  - Left migrations `001`–`003` untouched and added a new forward migration `server/migrations/004_backfill_notes_content.sql` that runs `UPDATE notes SET content = body WHERE (content IS NULL OR content = '') AND body IS NOT NULL;`.
+  - Updated `server/seed.js` to populate both `body` and `content` (matching `POST /api/leads/:id/notes`).
+  - Kept `GET /api/leads/:id` reading `notes.content` so no new read dependency on the soon-to-be-dropped `body` column is introduced.
+- **Verification:** Added 2 regression tests in `test/notes.test.js` simulating a DB with `001`–`003` already recorded in `schema_migrations` and pre-migration notes in `body`. Both failed before the fix and all 9 tests pass after (`node --test test/*.test.js`), plus verified `seed.js` produces 399 notes with 0 empty `content` values.
+
 
 ## 6. Duplicate thank-you messages and duplicate leads in the list
 - **How I found it:** _TBD_
