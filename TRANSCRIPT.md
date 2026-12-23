@@ -741,5 +741,162 @@ Ready for you to commit and name the next bug.
 ---
 Did not add an index on `leads(created_at)` (separate schema change, not needed at current scale; can revisit if `leads` grows large). **Risk:** `GET /api/stats` stays unauthenticated and global (returns total across both teams, matching existing behavior).
 
+---
+
+### Session 5 — Bug #6: Duplicate Thank-You Emails & Duplicate Leads (Turn 10 — Diagnose & RED Test)
+
+**User:**
+
+Bug #2 is committed and pushed. Moving to Bug #6: duplicate leads and duplicate thank-you emails on double-tap/retries.
+
+I checked `server/app.js`, `001_init.sql`, and `web/src/EnquiryForm.jsx`:
+- `EnquiryForm` already keeps the same `submission_id` across retries until success, but doesn't disable the Submit button while in-flight.
+- `001_init.sql` has no unique index on `leads.submission_id`.
+- `POST /api/leads` awaits `mailer.send()` before inserting into SQLite and never deduplicates by `submission_id`.
+
+Can you check `server/lib/mailer.js` too so we don't miss anything, then add failing regression tests in `test/` covering:
+1. Sequential retry with the same `submission_id` (only 1 lead, 1 email).
+2. Concurrent double-submit (`Promise.all`) with the same `submission_id` and a slightly delayed mailer (only 1 lead, 1 email).
+3. Multiple leads submitted with no `submission_id` still both succeed.
+
+Stop after confirming RED so I can commit the failing tests before we add migration `005` and the fix.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed mailer.js:L1-10
+Analyzed EnquiryForm.jsx:L1-44
+Analyzed app.js:L30-55
+Created idempotency.test.js
+Ran run test suite for Bug #6 RED · Exited with code 1
+
+Confirmed all root causes for Bug #6, including `server/lib/mailer.js`, and verified the new regression tests fail (RED).
+
+### 1. Root Cause Evidence
+
+1. **[server/lib/mailer.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/mailer.js#L3-L10):**
+   - `send()` waits `delayMs` (default `25` ms; `5` ms in `test/helpers.js`) and unconditionally runs:
+     ```sql
+     INSERT INTO outbox (to_addr, subject, body) VALUES (?, ?, ?)
+     ```
+   - There is no deduplication in the mailer. Combined with `POST /api/leads` awaiting `mailer.send()` *before* inserting the lead, it widens the concurrent race window and can send thank-you emails even if the DB insert later fails.
+2. **[server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L32-L50):**
+   - Line 39 awaits `mailer.send(...)` before inserting into `leads` (lines 45–47).
+   - Never deduplicates by `submission_id` or handles a uniqueness conflict; passes raw `submission_id ?? null` (so empty string `''` would not be normalized to `null`).
+3. **[server/migrations/001_init.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/001_init.sql#L18):**
+   - `submission_id TEXT` has no `UNIQUE` constraint or unique index.
+   - Note for migration `005`: a partial unique index (`WHERE submission_id IS NOT NULL`) lets multiple `NULL` rows coexist, and if production already holds duplicate `submission_id` values, we should check whether to deduplicate existing rows first so creating the index does not fail.
+4. **[web/src/EnquiryForm.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/EnquiryForm.jsx#L8-L40):**
+   - Keeps `submissionId` until `api('/leads', ...)` succeeds (line 20), which is right for retries.
+   - Has no `sending` state, so `<button type="submit">Send</button>` (line 39) stays clickable while in flight, allowing double-taps to fire concurrent requests.
+
+---
+
+### 2. Regression Tests Added (RED)
+
+Created [test/idempotency.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/idempotency.test.js):
+- `sequential retry with same submission_id creates 1 lead and 1 email` — expects `second.body.id === first.body.id`, `leads = 1`, `outbox = 1` (accepts `200` or `201` on replay).
+- `concurrent double-submit with same submission_id creates 1 lead and 1 email` — fires two requests with `Promise.all` against a `30ms` mailer delay; expects same `id`, `leads = 1`, `outbox = 1`.
+- `multiple leads without submission_id both succeed` — verifies `NULL` handling stays intact (`leads = 2`, `outbox = 2`, distinct IDs).
+
+No production files or migrations were modified.
+
+---
+
+### 3. Test Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 15
+# pass 13
+# fail 2
+# duration_ms 1273.8921
+```
+
+- **Failed (expected RED, [test/idempotency.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/idempotency.test.js)):**
+  - `sequential retry with same submission_id creates 1 lead and 1 email` — `second.body.id !== first.body.id` (`2 !== 1`).
+  - `concurrent double-submit with same submission_id creates 1 lead and 1 email` — `second.body.id !== first.body.id` (`2 !== 1`).
+- **Passed:** `multiple leads without submission_id both succeed` and all 12 prior tests (`access`, `digest`, `leads`, `notes`, `stats`).
+
+Ready for you to review and commit the failing tests before we add migration `005`, the atomic insert-before-send fix in `server/app.js`, and submit-button disabling in `web/src/EnquiryForm.jsx`.
+
+---
+Did not check whether `mailer.send()` failing after a committed lead insert should trigger retry handling in `POST /api/leads`. **Risk:** Creating a unique index in production will fail if duplicate `submission_id` rows already exist from before this fix — let me know if migration `005` should clean up duplicates first.
+
+---
+
+### Session 5 — Bug #6: Duplicate Thank-You Emails & Duplicate Leads (Turn 11 — Minimal Fix & GREEN)
+
+**User:**
+
+Failing tests are committed. Let's apply the minimal fix for Bug #6 across the three layers:
+
+1. Migration `server/migrations/005_unique_submission_id.sql` (don't touch `001`–`004`):
+   - Yes, handle pre-existing duplicates safely without deleting lead rows: normalize empty/whitespace `submission_id` to `NULL`, null out `submission_id` on duplicate rows keeping the earliest `MIN(id)` per `submission_id`, then add `CREATE UNIQUE INDEX idx_leads_submission_id ON leads(submission_id) WHERE submission_id IS NOT NULL;`.
+2. `POST /api/leads` in `server/app.js`:
+   - Normalize `submission_id` (`typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null`).
+   - Insert into `leads` BEFORE calling `mailer.send()`, using `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`.
+   - If `result.changes === 0`, look up the existing lead by `submission_id` and return `200` with `{ id: existing.id }` without sending a second email. Only send the thank-you email when `changes === 1` and return `201`.
+3. `web/src/EnquiryForm.jsx`:
+   - Add a `submitting` state to guard `submit()` against double-taps and disable the Send button while in flight (resetting in `finally`, while still keeping the same `submissionId` on failure so retries stay idempotent).
+
+Run `node --test test/*.test.js` to confirm all 15 tests pass, and also verify our new `005` migration works against a DB that already has duplicate `submission_id` rows. Keep the diff tight.
+
+---
+
+**Assistant (Antigravity):**
+
+Created 005_unique_submission_id.sql
+Edited app.js
+Edited EnquiryForm.jsx
+Ran run test suite for Bug #6 GREEN
+Ran build frontend to verify EnquiryForm.jsx
+Ran verify migration 005 with duplicate rows
+Ran inspect git status and diff for Bug #6
+
+Applied the minimal fix for Bug #6 across all three layers and verified all 15 tests, the Vite build, and migration `005` against pre-existing duplicates.
+
+### Changes Made
+
+1. **Added [server/migrations/005_unique_submission_id.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/005_unique_submission_id.sql)** (migrations `001`–`004` untouched):
+   - Normalizes empty/whitespace `submission_id` to `NULL`.
+   - Nulls out `submission_id` on duplicate rows while keeping the earliest `MIN(id)` row and preserving all lead records.
+   - Adds `CREATE UNIQUE INDEX idx_leads_submission_id ON leads(submission_id) WHERE submission_id IS NOT NULL;`.
+2. **Updated [server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L37-L60)** (`POST /api/leads`):
+   - Normalizes `submissionId` (`typeof submission_id === 'string' && submission_id.trim() ? submission_id.trim() : null`).
+   - Inserts into `leads` **before** calling `mailer.send()` with `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`.
+   - When `result.changes === 0`, queries `SELECT id FROM leads WHERE submission_id = ?` and returns `200` with `{ id: existing.id }` without sending another email.
+   - Only calls `mailer.send()` and returns `201` when `result.changes === 1`.
+3. **Updated [web/src/EnquiryForm.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/EnquiryForm.jsx#L9-L47)**:
+   - Added `submitting` state guarding `submit()` against double-taps, disabling the submit button (`Sending...`) while in flight, and resetting in `finally` while keeping the same `submissionId` on failure.
+
+---
+
+### Verification
+
+- **`node --test test/*.test.js`** (run in `C:\Users\hp\Desktop\MM\lead-desk`, outside sandbox for localhost `fetch`):
+  ```text
+  # tests 15
+  # pass 15
+  # fail 0
+  # duration_ms 1058.6456
+  ```
+  - `test/idempotency.test.js`: 3/3 pass (`sequential retry...`, `concurrent double-submit...`, `multiple leads without submission_id both succeed`).
+  - Existing suites: `access` (3/3), `digest` (1/1), `leads` (4/4), `notes` (2/2), `stats` (2/2).
+- **Migration `005` duplicate-row check** (in-memory DB migrated to `004`, seeded with 3 `'dup-1'` rows, `'   '`, `''`, and 2 `NULL` rows, then `migrate(db)`):
+  ```text
+  OK: [ '005_unique_submission_id.sql' ]
+  All 7 rows preserved; submission_id values: ['dup-1', null, null, null, null, null, null]
+  ```
+- **`npm run build`**: succeeded (`✓ 34 modules transformed`, `built in 1.65s`).
+- `git status --short` shows only `server/app.js` (`+14/-4`), `web/src/EnquiryForm.jsx` (`+8/-1`), and `server/migrations/005_unique_submission_id.sql`.
+
+Ready for you to commit and move to the last bug (Bug #3).
+
+---
+Did not click through `EnquiryForm.jsx` in a live browser (verified via `npm run build` only). **Risk:** If `mailer.send()` throws *after* the lead row is inserted, a retry with the same `submission_id` will see `changes === 0` and return `200` without re-sending the email (acceptable minimal tradeoff without an outbox/retry queue).
+
 
 

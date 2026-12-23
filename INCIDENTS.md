@@ -50,9 +50,16 @@
 - **Verification:** Added 2 regression tests in `test/notes.test.js` simulating a DB with `001`–`003` already recorded in `schema_migrations` and pre-migration notes in `body`. Both failed before the fix and all 9 tests pass after (`node --test test/*.test.js`), plus verified `seed.js` produces 399 notes with 0 empty `content` values.
 
 
-## 6. Duplicate thank-you messages and duplicate leads in the list
-- **How I found it:** _TBD_
-- **Root cause:** _TBD_
-- **Fix:** _TBD_
-- **Verification:** _TBD_
+## 6. Duplicate thank-you emails and duplicate leads on enquiry submission
+- **How I found it:** Inspected `POST /api/leads` in `server/app.js`, `server/lib/mailer.js`, `server/migrations/001_init.sql`, and `web/src/EnquiryForm.jsx`. `EnquiryForm` already generated one `submission_id` per form fill and only rotated it after success, meaning double-taps and retries already sent the same `submission_id`—but nothing enforced it.
+- **Root cause:** Three gaps across the stack:
+  1. **Database (`server/migrations/001_init.sql`):** `leads.submission_id` had no `UNIQUE` constraint or unique index, allowing duplicate rows across retries and concurrent Lambda instances.
+  2. **Backend (`server/app.js` & `server/lib/mailer.js`):** `POST /api/leads` awaited `mailer.send()` (which waits `delayMs` and writes unconditionally to `outbox`) *before* inserting into `leads`, and never checked or conflicted on `submission_id`. Two concurrent requests both passed into `mailer.send()`, producing two leads and two emails.
+  3. **Frontend (`web/src/EnquiryForm.jsx`):** The form had no in-flight `submitting` guard, leaving the `Send` button clickable so mobile double-taps on slow connections fired concurrent requests.
+- **Fix:**
+  - Added forward migration `server/migrations/005_unique_submission_id.sql` (leaving `001`–`004` untouched) to normalize blank `submission_id` values to `NULL`, safely clear `submission_id` on pre-existing duplicate rows while preserving all lead records (keeping `MIN(id)`), and create a partial unique index `idx_leads_submission_id` on `leads(submission_id) WHERE submission_id IS NOT NULL`.
+  - Updated `POST /api/leads` in `server/app.js` to normalize `submission_id` and insert into `leads` *before* calling `mailer.send()` using `ON CONFLICT(submission_id) WHERE submission_id IS NOT NULL DO NOTHING`. Replays (`changes === 0`) return `200` with the existing lead `id` without sending another email; only the winning insert (`changes === 1`) sends the email and returns `201`.
+  - Updated `web/src/EnquiryForm.jsx` to track `submitting` state, guard `submit()`, and disable the button while in flight (retaining the same `submissionId` on errors so retries remain idempotent).
+- **Verification:** Added 3 regression tests in `test/idempotency.test.js` covering sequential retries, concurrent `Promise.all` double-submits with a delayed mailer, and multiple leads without `submission_id`. Both deduplication tests failed before the fix and all 15 tests pass after (`node --test test/*.test.js`), migration `005` succeeded against seeded duplicate rows without data loss, and `npm run build` succeeded.
+
 
