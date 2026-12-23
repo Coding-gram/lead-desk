@@ -616,5 +616,130 @@ Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`
 Checked `digestWindow` (`start`, `end`, `ymd`) and `node --test test/*.test.js` (10/10 pass).
 **Not checked:** `README.md:74` still states the server clock is in IST (left untouched per minimal diff scope).
 
+---
+
+### Session 4 — Bug #2: "Leads Today" Counter Drops to Zero (Turn 8 — Diagnose & RED Test)
+
+**User:**
+
+Moving to Bug #2 next: the "Leads today" counter drops back to zero on the live site even though it works fine locally.
+
+I see `leadsToday` is tracked in memory in `server/app.js`, which won't survive Lambda cold starts or multiple concurrent containers—and won't roll over cleanly at IST midnight either. Can you check `server/app.js`, `server/lib/digest.js`, and `web/src/Dashboard.jsx` to see if anything else touches it, then write a failing test in `test/` simulating two app instances sharing one DB (plus IST day boundaries using `clock`)? Stop after confirming RED so I can commit the failing test first.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed Dashboard.jsx:L1-41
+Analyzed app.js:L1-65
+Ran search all references to leadsToday and stats
+Created stats.test.js
+Ran run test suite for Bug #2 RED · Exited with code 1
+
+Bug #2 is confirmed: `leadsToday` is stored in per-instance process memory instead of being queried from SQLite, and it tracks day rollover using the host OS timezone only on writes.
+
+### 1. Root Cause Evidence
+
+1. **In-memory per-instance state in [server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L12-L14), [lines 53–57](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L53-L57), and [lines 62–64](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L62-L64):**
+   - `let leadsToday = 0;` (line 13) and `let counterDay = clock().toDateString();` (line 14) are scoped to each `createApp()` instance.
+   - On AWS Lambda (per [README.md](file:///C:/Users/hp/Desktop/MM/lead-desk/README.md#L75)), multiple containers run concurrently and idle ones are recycled; any fresh or different container starts with `leadsToday = 0`, so `GET /api/stats` drops back to zero.
+   - `GET /api/stats` (lines 62–64) never checks for day rollover — rollover only runs inside `POST /api/leads` (lines 53–56), so after midnight with no new lead yet, it returns yesterday's count.
+   - `clock().toDateString()` (lines 14, 53–54) uses the host OS timezone (`UTC` on Lambda), rolling over at `05:30 AM IST` instead of IST midnight.
+2. **Other checked files:**
+   - [web/src/Dashboard.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/Dashboard.jsx#L10-L13) and [line 30](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/Dashboard.jsx#L30) only poll `GET /api/stats` every 10 seconds and display `stats.leadsToday` — nothing else mutates it.
+   - [server/lib/digest.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/digest.js#L1-L11) already defines `IST_OFFSET_MS` and explicit `+05:30` IST day-boundary logic (for yesterday), so in the fix step we can reuse a small `istDayWindow(date)` helper there rather than duplicating IST date math.
+
+---
+
+### 2. Failing Regression Tests Added (RED)
+
+Created [test/stats.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/stats.test.js) with 2 focused tests:
+- `leadsToday is shared across app instances using the same DB` — creates a lead on `instanceA`, queries `GET /api/stats` on `instanceB` sharing the same DB; expects `1`.
+- `leadsToday counts only today in IST even when server TZ is UTC` — sets `TZ=UTC`, injects `clock = 2026-12-24T01:00:00+05:30`, seeds one lead at `2026-12-23 23:59:59.999 IST` and two leads at `00:00:00` and `00:45:00 IST` on `2026-12-24`; expects `2`.
+
+No production files were modified.
+
+---
+
+### 3. Test Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 12
+# pass 10
+# fail 2
+# duration_ms 1096.4369
+```
+
+- **Failed (expected RED, [test/stats.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/stats.test.js)):**
+  - `leadsToday is shared across app instances using the same DB` — actual `0`, expected `1`
+  - `leadsToday counts only today in IST even when server TZ is UTC` — actual `0`, expected `2`
+- **Passed (existing suite):** `test/access.test.js` (3/3), `test/digest.test.js` (1/1), `test/leads.test.js` (4/4), `test/notes.test.js` (2/2).
+
+Ready for you to review and commit the failing test before we apply the minimal fix.
+
+---
+Did not check whether `GET /api/stats` should also be team-scoped or require auth (Bug #2 only asks to fix the dropping counter; keeping existing public behavior). **Risk:** Without an index on `leads(created_at)`, `COUNT(*)` scans `leads` (fine at a few hundred rows, worth revisiting if `leads` grows large — Bug #3 handles query speed next).
+
+---
+
+### Session 4 — Bug #2: "Leads Today" Counter Drops to Zero (Turn 9 — Minimal Fix & GREEN)
+
+**User:**
+
+Failing tests are committed. Let's extract a small `istDayWindow(date)` helper in `server/lib/digest.js` so both `digestWindow` and `GET /api/stats` share the same `+05:30` IST boundary logic, then replace the in-memory `leadsToday` / `counterDay` state in `server/app.js` with a `COUNT(*)` query on `leads`. Keep the diff minimal and run `node --test test/*.test.js` to verify all 12 tests pass.
+
+---
+
+**Assistant (Antigravity):**
+
+Edited digest.js
+Edited app.js
+Ran run test suite for Bug #2 GREEN
+Ran inspect git status and diff for Bug #2
+
+Applied the minimal fix for Bug #2 and verified all 12 tests pass.
+
+### Changes Made
+
+1. **[server/lib/digest.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/digest.js#L4-L15)**:
+   - Extracted `istDayWindow(date = new Date())` returning `{ ymd, start, end }` with explicit `+05:30` boundaries.
+   - Simplified `digestWindow(now)` to delegate to `istDayWindow(new Date(now.getTime() - 24 * 60 * 60 * 1000))`.
+2. **[server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L4-L58)**:
+   - Removed the in-memory `leadsToday` / `counterDay` state and rollover block from `createApp()` and `POST /api/leads`.
+   - Updated `GET /api/stats` to query SQLite using `istDayWindow(clock())`:
+     ```sql
+     SELECT COUNT(*) AS leadsToday FROM leads WHERE created_at >= ? AND created_at <= ?
+     ```
+   - Net diff across both files: `server/app.js` (`+5/-11`), `server/lib/digest.js` (`+7/-3`).
+
+---
+
+### Verification
+
+- **`node --test test/*.test.js`** (run in `C:\Users\hp\Desktop\MM\lead-desk`, outside sandbox for localhost `fetch`):
+  ```text
+  # tests 12
+  # suites 0
+  # pass 12
+  # fail 0
+  # cancelled 0
+  # skipped 0
+  # todo 0
+  # duration_ms 989.4874
+  ```
+  - `test/stats.test.js`: 2/2 pass.
+  - `test/access.test.js`: 3/3 pass.
+  - `test/digest.test.js`: 1/1 pass.
+  - `test/leads.test.js`: 4/4 pass.
+  - `test/notes.test.js`: 2/2 pass.
+- `git status --short` shows only `server/app.js` and `server/lib/digest.js`.
+
+Ready for you to commit and name the next bug.
+
+---
+Did not add an index on `leads(created_at)` (separate schema change, not needed at current scale; can revisit if `leads` grows large). **Risk:** `GET /api/stats` stays unauthenticated and global (returns total across both teams, matching existing behavior).
+
 
 

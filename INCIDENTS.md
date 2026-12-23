@@ -8,10 +8,15 @@
 
 
 ## 2. "Leads today" counter drops back to zero on the live site
-- **How I found it:** _TBD_
-- **Root cause:** _TBD_
-- **Fix:** _TBD_
-- **Verification:** _TBD_
+- **How I found it:** Inspected `server/app.js`, `server/lib/digest.js`, and `web/src/Dashboard.jsx` to trace where `stats.leadsToday` is computed and persisted.
+- **Root cause:**
+  1. `server/app.js` stored `leadsToday` and `counterDay` as per-instance in-memory variables inside `createApp()`. On AWS Lambda, requests are routed across multiple concurrent containers and idle containers are recycled, so any fresh or different instance starts with `leadsToday = 0`.
+  2. Rollover was only checked inside `POST /api/leads` (never on `GET /api/stats`), and used `clock().toDateString()`, which relies on the host OS timezone (`UTC` on Lambda) and rolls over at `05:30 AM IST` instead of IST midnight.
+- **Fix:**
+  - Extracted a shared `istDayWindow(date)` helper in `server/lib/digest.js` with explicit `+05:30` boundaries (reused by `digestWindow()`).
+  - Removed the in-memory `leadsToday` and `counterDay` state from `server/app.js` and updated `GET /api/stats` to query SQLite directly (`SELECT COUNT(*) AS leadsToday FROM leads WHERE created_at >= ? AND created_at <= ?`) using `istDayWindow(clock())`.
+- **Verification:** Added 2 regression tests in `test/stats.test.js` covering two independent app instances sharing the same database and IST midnight boundaries under `TZ=UTC`. Both failed before the fix and all 12 tests pass after (`node --test test/*.test.js`).
+
 
 ## 3. Leads list takes several seconds with a few hundred leads
 - **How I found it:** _TBD_
