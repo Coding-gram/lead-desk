@@ -18,11 +18,16 @@
 - **Verification:** Added 2 regression tests in `test/stats.test.js` covering two independent app instances sharing the same database and IST midnight boundaries under `TZ=UTC`. Both failed before the fix and all 12 tests pass after (`node --test test/*.test.js`).
 
 
-## 3. Leads list takes several seconds with a few hundred leads
-- **How I found it:** _TBD_
-- **Root cause:** _TBD_
-- **Fix:** _TBD_
-- **Verification:** _TBD_
+## 3. Leads list takes several seconds to load on the live site
+- **How I found it:** Inspected `GET /api/leads` in `server/app.js`, `web/src/LeadList.jsx`, `web/src/Dashboard.jsx`, and migrations `001_init.sql` / `002_notes.sql`, then ran `EXPLAIN QUERY PLAN` on the lead list queries. The frontend only makes a single `GET /api/leads` request on mount.
+- **Root cause:**
+  1. `GET /api/leads` in `server/app.js` had a 2N+1 query loop: 1 query to fetch scoped leads, followed inside `leads.map()` by up to 1 query per lead to `users` for `owner_name` and 1 query per lead to `notes` for `notes_count`. For 400 seeded leads, that executed ~669 sequential SQL round trips (up to 802 when all leads have owners)—fast on local SQLite, but ~6.7–8.0 seconds on hosted SQLite with ~10 ms network latency per round trip.
+  2. Neither `notes(lead_id)` nor `leads(created_at)` was indexed, causing repeated full-table `SCAN notes` and temporary B-tree sorting on `leads.created_at`.
+- **Fix:**
+  - Rewrote `GET /api/leads` in `server/app.js` as a single SQL query using `LEFT JOIN users ON users.id = leads.owner_id` and `LEFT JOIN (SELECT lead_id, COUNT(*) AS notes_count FROM notes GROUP BY lead_id) n ON n.lead_id = leads.id`, preserving `leadScope(req.user)` via `WHERE (${scope.where}) ORDER BY leads.created_at DESC`.
+  - Added forward migration `server/migrations/006_add_indexes.sql` (leaving `001`–`005` untouched) creating `idx_notes_lead_id` on `notes(lead_id)` and `idx_leads_created_at` on `leads(created_at)`.
+- **Verification:** Added `test/performance.test.js` seeding 12 owned/unassigned leads with 0–2 notes and counting SQL statements executed during `GET /api/leads`. Statement count dropped from 22 to 2 (`requireUser` + 1 joined query; ~669 to 2 at 400 leads), response shape and ordering matched, `EXPLAIN QUERY PLAN` confirmed both new indexes are used across `GET /api/leads`, `GET /api/leads/:id`, `GET /api/stats`, and `runDigest`, and all 16 tests pass (`node --test test/*.test.js`).
+
 
 ## 4. Sales manager can see leads belonging to the Accounts team
 - **How I found it:** Inspected `server/lib/access.js`, `server/app.js`, and `server/seed.js`. Seed users and lead teams were assigned properly, so I traced how `GET /api/leads` and the single-lead routes enforce team authorization.

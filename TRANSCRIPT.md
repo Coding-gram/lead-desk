@@ -898,5 +898,166 @@ Ready for you to commit and move to the last bug (Bug #3).
 ---
 Did not click through `EnquiryForm.jsx` in a live browser (verified via `npm run build` only). **Risk:** If `mailer.send()` throws *after* the lead row is inserted, a retry with the same `submission_id` will see `changes === 0` and return `200` without re-sending the email (acceptable minimal tradeoff without an outbox/retry queue).
 
+---
+
+### Session 6 — Bug #3: Slow Leads List / N+1 Queries (Turn 12 — Diagnose & RED Test)
+
+**User:**
+
+Bug #6 is committed and pushed. Last bug — Bug #3:
+"The leads list takes several seconds to load on the live site (fast locally)."
+
+Looking at `GET /api/leads` in `server/app.js`, it's a classic 2N+1 query loop: 1 query for all leads, then inside `leads.map()` it runs 2 queries per lead (owner name from `users`, note count from `notes`). With 400 leads on hosted SQLite, that's ~800 sequential round-trips.
+
+Can you also check `web/src/Dashboard.jsx` and `server/migrations/001_init.sql` / `002_notes.sql` to see if the frontend or missing indexes (like `notes(lead_id)`) also contribute? Then add a failing regression test in `test/` that seeds multiple leads (some with owners/notes, some unassigned/without notes), counts SQL statements executed during `GET /api/leads` (excluding `requireUser` or bounding total queries to `<= 2`), and verifies `owner_name`, `notes_count`, and ordering. Stop after confirming RED so I can commit the failing test first.
+
+---
+
+**Assistant (Antigravity):**
+
+Analyzed SKILL.md:L1-267
+Analyzed LeadList.jsx:L1-42
+Analyzed app.js:L55-90
+Ran measure baseline query plans for Bug #3
+Created performance.test.js
+Ran run test suite for Bug #3 RED · Exited with code 1
+
+Bug #3 is confirmed: `GET /api/leads` runs a **2N+1** query loop with a full table scan on `notes` for every lead. The frontend is not the bottleneck.
+
+### 1. Root Cause Evidence & Baseline Measurements
+
+1. **2N+1 loop in [server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L70-L83):**
+   - `requireUser` (lines 17–21): `SELECT * FROM users WHERE id = ?` (1 query).
+   - Lines 72–74: `SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC` (1 query).
+   - Lines 76–80 (`leads.map(...)`):
+     - `SELECT name FROM users WHERE id = ?` whenever `lead.owner_id` is non-null (up to N queries).
+     - `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` for every lead (N queries).
+   - For the 400 seeded leads (~267 owned, 133 unassigned in [server/seed.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/seed.js#L41)), that is **~669 sequential round trips** (up to **802** when all leads have owners). At ~10 ms per hosted SQLite round trip ([README.md](file:///C:/Users/hp/Desktop/MM/lead-desk/README.md#L76)), that is **~6.7–8.0 s** per load.
+
+2. **Missing indexes & `EXPLAIN QUERY PLAN` ([001_init.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/001_init.sql), [002_notes.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/002_notes.sql)):**
+   - No index exists on `notes(lead_id)` or `leads(created_at)`.
+   - Baseline plans (400 synthetic leads in memory):
+     - `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` → **`SCAN notes`** (full scan repeated N times).
+     - `SELECT * FROM leads WHERE 1 = 1 ORDER BY created_at DESC` → `SCAN leads` + `USE TEMP B-TREE FOR ORDER BY`.
+   - Proposed single query (`LEFT JOIN users` + `LEFT JOIN (SELECT lead_id, COUNT(*) AS notes_count FROM notes GROUP BY lead_id) n`):
+     - `MATERIALIZE n` (`SCAN notes` **once**, `USE TEMP B-TREE FOR GROUP BY`), `SCAN leads`, `SEARCH users USING INTEGER PRIMARY KEY (rowid=?)`, `BLOOM FILTER ON n`, `SEARCH n USING AUTOMATIC COVERING INDEX (lead_id=?)`, `USE TEMP B-TREE FOR ORDER BY`.
+     - Cuts round trips from **1 + 1 + ~2N** down to **2** total (`requireUser` + 1 query). Adding an index on `notes(lead_id)` (optional migration `006`) would also speed up `GET /api/leads/:id` and the `GROUP BY`, though eliminating the 2N+1 loop is the dominant win.
+
+3. **Frontend verified not a contributor:**
+   - [web/src/LeadList.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/LeadList.jsx#L8-L10) makes a single `api('/leads')` call on mount.
+   - [web/src/Dashboard.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/Dashboard.jsx#L9-L14) only polls `GET /api/stats` every 10 seconds when mounted (and unmounts when viewing `LeadList`, per [web/src/App.jsx](file:///C:/Users/hp/Desktop/MM/lead-desk/web/src/App.jsx#L44-L45)).
+
+---
+
+### 2. Failing Regression Test Added (RED)
+
+Created [test/performance.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/performance.test.js):
+- Seeds 12 leads (8 owned, 4 unassigned, mixed teams, 0/1/2 notes, distinct `created_at`).
+- Wraps `db.prepare` to count SQL statements executed during `GET /api/leads`.
+- Asserts `rows.length === 12`, newest-first order, exact `owner_name` (`'User 2'` and `null`), exact `notes_count` (`2`, `1`, `0`), and `queryCount <= 2`.
+
+No production files or migrations were modified.
+
+---
+
+### 3. Test Verification (`node --test test/*.test.js`)
+
+Run in `C:\Users\hp\Desktop\MM\lead-desk` (outside sandbox for localhost `fetch`):
+
+```text
+# tests 16
+# pass 15
+# fail 1
+# duration_ms 1268.2684
+```
+
+- **Failed (expected RED, [test/performance.test.js](file:///C:/Users/hp/Desktop/MM/lead-desk/test/performance.test.js)):**
+  - `GET /api/leads fetches leads, owner_name, and notes_count in at most 2 queries` — all response-shape, ordering, `owner_name`, and `notes_count` assertions passed; failed with:
+    ```text
+    Expected at most 2 SQL statements (auth + leads), got 22
+    ```
+    (`1` auth + `1` leads + `8` owners + `12` notes = `22`.)
+- **Passed:** all 15 prior tests (`access`, `digest`, `idempotency`, `leads`, `notes`, `stats`).
+
+Ready for you to commit the failing test. When proceeding, let me know if you want only the single-query fix in `server/app.js` or also a lightweight `006` index migration on `notes(lead_id)` / `leads(created_at)`.
+
+---
+Did not benchmark wall-clock latency over a simulated 10 ms network delay (verified query count and SQLite `EXPLAIN QUERY PLAN` instead). **Risk:** `GET /api/leads` has no pagination yet; acceptable at a few hundred leads, worth revisiting if `leads` grows to tens of thousands.
+
+---
+
+### Session 6 — Bug #3: Slow Leads List / N+1 Queries (Turn 13 — Minimal Fix & GREEN)
+
+**User:**
+
+Failing test is committed. Let's apply the fix for Bug #3:
+
+1. Rewrite `GET /api/leads` in `server/app.js` into a single SQL query using `LEFT JOIN users ON users.id = leads.owner_id` and `LEFT JOIN (SELECT lead_id, COUNT(*) AS notes_count FROM notes GROUP BY lead_id) n ON n.lead_id = leads.id`, selecting `leads.*, users.name AS owner_name, COALESCE(n.notes_count, 0) AS notes_count` with `WHERE ${scope.where} ORDER BY leads.created_at DESC`. (Check that `leadScope` columns stay unambiguous for admin, manager, and member roles.)
+2. Yes, add a small `server/migrations/006_add_indexes.sql` (without touching `001`–`005`) with indexes on `notes(lead_id)` and `leads(created_at)` since they help `GET /api/leads`, `GET /api/leads/:id`, `GET /api/stats`, and the daily digest.
+3. Run `node --test test/*.test.js` to confirm all 16 tests pass, and verify the updated `EXPLAIN QUERY PLAN` uses the new indexes. Keep the diff minimal.
+
+---
+
+**Assistant (Antigravity):**
+
+Edited app.js
+Created 006_add_indexes.sql
+Ran run test suite for Bug #3 GREEN
+Ran verify EXPLAIN QUERY PLAN with new indexes
+Ran inspect git status and diff for Bug #3
+
+Applied the fix for Bug #3, verified all 16 tests pass, and confirmed both new indexes are actively used by SQLite across all four queries.
+
+### Changes Made
+
+1. **[server/app.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/app.js#L70-L85)** (`GET /api/leads`):
+   - Replaced the `leads.map(...)` 2N+1 loop with a single SQL query:
+     ```sql
+     SELECT leads.*, users.name AS owner_name, COALESCE(n.notes_count, 0) AS notes_count
+     FROM leads
+     LEFT JOIN users ON users.id = leads.owner_id
+     LEFT JOIN (SELECT lead_id, COUNT(*) AS notes_count FROM notes GROUP BY lead_id) n
+       ON n.lead_id = leads.id
+     WHERE (${scope.where})
+     ORDER BY leads.created_at DESC
+     ```
+   - Verified `leadScope()` in [server/lib/access.js](file:///C:/Users/hp/Desktop/MM/lead-desk/server/lib/access.js#L5-L15) stays unambiguous for every role (`1 = 1`, `leads.team = ?`, `leads.team = ? AND (leads.owner_id = ? OR leads.owner_id IS NULL)`, `1 = 0`), and wrapped `${scope.where}` in parentheses.
+2. **Added [server/migrations/006_add_indexes.sql](file:///C:/Users/hp/Desktop/MM/lead-desk/server/migrations/006_add_indexes.sql)** (migrations `001`–`005` untouched):
+   ```sql
+   CREATE INDEX idx_notes_lead_id ON notes(lead_id);
+   CREATE INDEX idx_leads_created_at ON leads(created_at);
+   ```
+
+---
+
+### Verification
+
+- **`node --test test/*.test.js`** (run in `C:\Users\hp\Desktop\MM\lead-desk`, outside sandbox for localhost `fetch`):
+  ```text
+  # tests 16
+  # pass 16
+  # fail 0
+  # duration_ms 1049.0939
+  ```
+  - `test/performance.test.js`: 1/1 pass (query count dropped from **22 → 2** on the 12-lead fixture; for 400 seeded leads, **~669 → 2**).
+  - All other suites pass: `access` (3/3), `digest` (1/1), `idempotency` (3/3), `leads` (4/4), `notes` (2/2), `stats` (2/2).
+
+- **`EXPLAIN QUERY PLAN` after `006_add_indexes.sql` (400 synthetic leads in memory):**
+  - **`GET /api/leads`**:
+    - `SCAN notes USING COVERING INDEX idx_notes_lead_id` (removed `USE TEMP B-TREE FOR GROUP BY` vs. pre-index plan)
+    - `SCAN leads USING INDEX idx_leads_created_at` (removed `USE TEMP B-TREE FOR ORDER BY` vs. pre-index plan)
+    - `SEARCH users USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN`
+    - `BLOOM FILTER ON n (lead_id=?)` + `SEARCH n USING AUTOMATIC COVERING INDEX (lead_id=?) LEFT-JOIN`
+  - **`GET /api/leads/:id` notes**: `SEARCH notes USING INDEX idx_notes_lead_id (lead_id=?)`
+  - **`GET /api/stats`**: `SEARCH leads USING COVERING INDEX idx_leads_created_at (created_at>? AND created_at<?)`
+  - **Digest (`runDigest`)**: `SEARCH leads USING INDEX idx_leads_created_at (created_at>? AND created_at<?)`
+
+- `git status --short` shows only `server/app.js` (`+10/-8`) and `server/migrations/006_add_indexes.sql`.
+
+All 6 reported bugs (4, 5, 1, 2, 6, 3) are now fixed and covered by passing regression tests. Ready for you to commit Bug #3.
+
+---
+Did not add pagination to `GET /api/leads` (kept scope strictly minimal for a few hundred leads; worth adding `LIMIT`/cursor pagination if row count grows large). **Risk:** The two new indexes add a small write cost on every lead/note insert, outweighed by removing full scans and sorting across all read paths.
+
 
 
